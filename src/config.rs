@@ -6,6 +6,7 @@ use serde::{
 use tracing::warn;
 use url::Url;
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{fmt, fs};
@@ -33,6 +34,12 @@ pub struct Config {
     /// Whether only to show the first name of a contact
     #[serde(default)]
     pub first_name_only: bool,
+    /// Show the channel list on startup. Alt+L still toggles it at runtime.
+    #[serde(default)]
+    pub show_channel_list: bool,
+    /// Local display names, keyed by contact UUID or exact full name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, NonEmptyString>,
     /// Whether to show receipts (sent, delivered, read) information next to your user name in UI
     #[serde(default = "default_true")]
     pub show_receipts: bool,
@@ -85,6 +92,12 @@ impl TryFrom<String> for NonEmptyString {
         } else {
             Ok(Self(s))
         }
+    }
+}
+
+impl AsRef<str> for NonEmptyString {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 
@@ -229,6 +242,8 @@ impl Config {
             data_dir: default_data_dir(),
             deprecated_signal_db_path: default_signal_db_path(),
             first_name_only: false,
+            show_channel_list: false,
+            aliases: BTreeMap::new(),
             show_receipts: true,
             notifications: NotificationConfig::default(),
             bell: true,
@@ -260,6 +275,40 @@ impl Config {
     pub fn load_installed_passphrase() -> anyhow::Result<Option<Passphrase>> {
         let loaded = Self::load_installed()?;
         Ok(loaded.and_then(|c| c.config.passphrase))
+    }
+
+    /// Update just this contact, preserving comments and settings edited since startup.
+    pub(crate) fn save_nickname(
+        &mut self,
+        path: &Path,
+        id: uuid::Uuid,
+        nickname: &str,
+    ) -> anyhow::Result<()> {
+        let path = path.canonicalize()?;
+        let original = fs::read_to_string(&path)?;
+        let mut doc = original.parse::<toml_edit::DocumentMut>()?;
+        let aliases = doc
+            .as_table_mut()
+            .entry("aliases")
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .context("invalid aliases table")?;
+        let key = id.to_string();
+        if nickname.is_empty() {
+            aliases.remove(&key);
+        } else {
+            aliases.insert(&key, toml_edit::value(nickname));
+        }
+        let updated = doc.to_string();
+        let config: Config = toml::from_str(&updated)?;
+        // A private temporary file in the same directory makes replacement atomic.
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(path.parent().context("invalid config path")?)?;
+        tmp.write_all(updated.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path)?;
+        self.aliases = config.aliases;
+        Ok(())
     }
 
     /// Saves a new config file in case it does not exist.
@@ -395,7 +444,7 @@ impl SqliteConfig {
 /// 3. Platform config dir (e.g. ~/Library/Application Support on macOS)/gurk/gurk.toml
 /// 4. Platform config dir/gurk.toml
 /// 5. $HOME/.gurk.toml
-fn installed_config() -> Option<PathBuf> {
+pub fn installed_config() -> Option<PathBuf> {
     // Check XDG_CONFIG_HOME first (works on all platforms if set)
     if let Ok(xdg_config) = std::env::var("XDG_CONFIG_HOME") {
         let xdg_dir = PathBuf::from(xdg_config);
@@ -483,6 +532,20 @@ mod tests {
                 display_name: "Tyler Durden".to_string(),
             })
         }
+    }
+
+    #[test]
+    fn sidebar_and_alias_settings() {
+        let user = "[user]\ndisplay_name = 'Me'";
+        let old: Config = toml::from_str(user).unwrap();
+        assert!(!old.show_channel_list);
+        assert!(old.aliases.is_empty());
+        let settings =
+            format!("show_channel_list = true\n{user}\n[aliases]\n'Richard Example' = 'Rich'");
+        let config: Config = toml::from_str(&settings).unwrap();
+        assert!(config.show_channel_list);
+        assert_eq!(config.aliases["Richard Example"].as_ref(), "Rich");
+        assert!(toml::from_str::<Config>(&settings.replace("'Rich'", "'  '")).is_err());
     }
 
     #[test]

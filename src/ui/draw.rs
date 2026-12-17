@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use chrono::Datelike;
 use itertools::Itertools;
+use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, List, ListDirection, ListItem, Paragraph};
-use ratatui::{Frame, widgets::ListState};
+use ratatui::widgets::{Block, Clear, List, ListDirection, ListItem, Paragraph};
+use ratatui::{Frame, style::Stylize, widgets::ListState};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     widgets::Padding,
@@ -30,6 +31,7 @@ use crate::storage::MessageId;
 use crate::util::utc_timestamp_msec_to_local;
 
 use super::CHANNEL_VIEW_RATIO;
+use super::chrome::{conversation, draw_nickname, ellipsize, panel};
 use super::name_resolver::NameResolver;
 
 /// The main function drawing the UI for each frame
@@ -73,6 +75,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.select_channel.is_shown {
         draw_select_channel_popup(f, &mut app.select_channel);
     }
+    if let Some(editor) = &app.nickname {
+        draw_nickname(f, editor);
+    }
 }
 
 fn draw_select_channel_popup(f: &mut Frame, select_channel: &mut SelectChannel) {
@@ -82,11 +87,8 @@ fn draw_select_channel_popup(f: &mut Frame, select_channel: &mut SelectChannel) 
         .direction(Direction::Vertical)
         .split(area);
     f.render_widget(Clear, area);
-    let input = Paragraph::new(Text::from(select_channel.input.data.clone())).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Select channel"),
-    );
+    let input = Paragraph::new(Text::from(select_channel.input.data.clone()))
+        .block(panel().title(Span::raw(" Find a chat ").light_cyan().bold()));
     f.render_widget(input, chunks[0]);
     let cursor = &select_channel.input.cursor;
     f.set_cursor_position((
@@ -104,7 +106,7 @@ fn draw_select_channel_popup(f: &mut Frame, select_channel: &mut SelectChannel) 
         _ => (),
     }
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL))
+        .block(panel())
         .highlight_style(Style::default().reversed());
     f.render_stateful_widget(list, chunks[1], &mut select_channel.state);
 }
@@ -126,18 +128,22 @@ fn draw_channels(f: &mut Frame, app: &mut App, area: Rect) {
         let label = if label_width <= channel_list_width || suffix.is_empty() {
             label
         } else {
-            let diff = label_width - channel_list_width;
-            let mut end = channel.name.width().saturating_sub(diff);
-            while !channel.name.is_char_boundary(end) {
-                end += 1;
+            let mut remaining = channel_list_width.saturating_sub(suffix.width());
+            let mut short = String::new();
+            for grapheme in channel_name.graphemes(true) {
+                let Some(rest) = remaining.checked_sub(grapheme.width()) else {
+                    break;
+                };
+                short.push_str(grapheme);
+                remaining = rest;
             }
-            format!("{}{}", &channel.name[0..end], suffix)
+            short + &suffix
         };
         ListItem::new(label)
     });
 
     let channels = List::new(channels)
-        .block(Block::default().borders(Borders::ALL).title("Channels"))
+        .block(panel().title(Span::raw(" Chats ").light_cyan().bold()))
         .highlight_style(Style::default().reversed());
     let no_channels = channels.is_empty();
     f.render_stateful_widget(channels, area, &mut app.channels.state);
@@ -200,6 +206,9 @@ fn wrap(text: &str, mut cursor: Cursor, width: usize) -> (String, Cursor, usize)
 }
 
 fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.width < 3 || area.height < 3 {
+        return;
+    }
     let text_width = area.width.saturating_sub(2) as usize;
     let (wrapped_input, cursor, num_input_lines) =
         wrap(&app.input.data, app.input.cursor.clone(), text_width);
@@ -215,14 +224,14 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     draw_messages(f, app, chunks[0]);
 
     let title = match (app.is_editing(), app.is_multiline_input) {
-        (true, true) => "Input (Editing, Multiline)",
-        (true, false) => "Input (Editing)",
-        (false, true) => "Input (Multiline)",
-        (false, false) => "Input",
+        (true, true) => " Edit · Multiline ",
+        (true, false) => " Edit message ",
+        (false, true) => " Message · Multiline ",
+        (false, false) => " Message ",
     };
 
-    let input = Paragraph::new(Text::from(wrapped_input))
-        .block(Block::default().borders(Borders::ALL).title(title));
+    let input =
+        Paragraph::new(Text::from(wrapped_input)).block(panel().title(Span::raw(title).cyan()));
     f.render_widget(input, chunks[1]);
     if !app.select_channel.is_shown {
         f.set_cursor_position((
@@ -263,6 +272,21 @@ fn prepare_receipts(app: &mut App) {
     }
 }
 
+// Ratatui emits an extra blank for a VS16 emoji's second cell when it used to
+// contain text. Crossterm prints that blank *after* the wide glyph, shifting
+// the following text (often a reaction's `]`). Treat it like any other wide cell.
+fn fix_emoji_redraw(buffer: &mut Buffer, area: Rect) {
+    for pos in area.positions() {
+        let cell = &mut buffer[pos];
+        if cell.symbol().contains('\u{fe0f}')
+            && let Some(width) = std::num::NonZeroU16::new(cell.cell_width())
+            && width.get() > 1
+        {
+            cell.set_diff_option(CellDiffOption::ForcedWidth(width));
+        }
+    }
+}
+
 fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
     // area without borders
     let height = area.height.saturating_sub(2) as usize;
@@ -278,12 +302,8 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(window) = app.window.as_ref() else {
         // No channel selected
         f.render_widget(
-            Paragraph::new("No Channel selected")
-                .block(
-                    Block::bordered()
-                        .title("Messages")
-                        .padding(Padding::top(area.height / 2)),
-                )
+            Paragraph::new("Select a chat with Ctrl+P")
+                .block(conversation(app, area.width).padding(Padding::top(area.height / 2)))
                 .centered(),
             area,
         );
@@ -293,12 +313,9 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
     if window.is_empty() {
         // No messages
         f.render_widget(
-            Paragraph::new("No messages")
-                .block(
-                    Block::bordered()
-                        .title("Messages")
-                        .padding(Padding::top(area.height / 2)),
-                )
+            Paragraph::new("No messages yet")
+                .dark_gray()
+                .block(conversation(app, area.width).padding(Padding::top(area.height / 2)))
                 .centered(),
             area,
         );
@@ -328,14 +345,15 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
     let selected_pos = selected.and_then(|s| ats.iter().position(|&at| at == s));
     let (start, end) = fit_window(&heights, height, selected_pos);
 
-    let visible = items[start..end].to_vec();
+    let visible = visible_items(&items[start..end], selected);
     let list = List::new(visible)
-        .block(Block::default().title("Messages").borders(Borders::ALL))
+        .block(conversation(app, area.width))
         .highlight_style(Style::default().reversed())
         .direction(ListDirection::BottomToTop);
     let mut state = ListState::default();
     state.select(selected_pos.map(|s| s - start));
     f.render_stateful_widget(list, area, &mut state);
+    fix_emoji_redraw(f.buffer_mut(), area);
 
     // draw inline images over their reserved rows; the list is laid out bottom to top
     let inner_bottom = area.y + 1 + height as u16;
@@ -367,6 +385,40 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
     app.positions.entry(channel_id).or_default().viewport_bottom = (!at_tail).then_some(new_bottom);
 }
 
+struct ChatItem {
+    lines: Vec<Line<'static>>,
+    sender: Uuid,
+    at: u64,
+    starts_section: bool,
+}
+
+// Items are newest first. Group only after fitting the viewport so scrolling
+// never leaves the oldest visible message without a name and timestamp.
+fn visible_items(items: &[ChatItem], selected: Option<u64>) -> Vec<ListItem<'static>> {
+    const GROUP_GAP_MS: u64 = 5 * 60 * 1000;
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let mut lines = item.lines.clone();
+            if !item.starts_section
+                && selected != Some(item.at)
+                && let Some(older) = items.get(idx + 1)
+                && older.sender == item.sender
+                && item.at.abs_diff(older.at) < GROUP_GAP_MS
+                && let Some(first) = lines.first_mut()
+                && let [_, time, author, delimiter, _] = first.spans.as_slice()
+            {
+                // Keep the receipt and body, including quote styling. Replacing the
+                // header with its display width preserves wrapping and image rows.
+                let indent = time.width() + author.width() + delimiter.width();
+                first.spans.splice(1..4, [Span::raw(" ".repeat(indent))]);
+            }
+            ListItem::new(Text::from(lines))
+        })
+        .collect()
+}
+
 fn build_candidates(
     app: &App,
     bottom: u64,
@@ -374,7 +426,7 @@ fn build_candidates(
     height: usize,
     until: Option<u64>,
 ) -> (
-    Vec<ListItem<'static>>,
+    Vec<ChatItem>,
     Vec<u64>,
     Vec<usize>,
     Vec<Vec<ImagePlacement>>,
@@ -392,7 +444,8 @@ fn build_candidates(
     // collect messages >= height and far enough to include `until`
     let mut candidates: Vec<&Message> = Vec::new();
     let mut seen_until = until.is_none();
-    for message in window.iter_rev_from(Some(bottom)) {
+    let mut history = window.iter_rev_from(Some(bottom));
+    for message in history.by_ref() {
         if Some(message.arrived_at) == until {
             seen_until = true;
         }
@@ -416,10 +469,14 @@ fn build_candidates(
     if app.config.show_receipts {
         prefix_width += RECEIPT_WIDTH;
     }
+    // On very narrow panes keep the author and message, not an empty time gutter.
+    if width < 24 {
+        prefix_width = 0;
+    }
     let prefix = " ".repeat(prefix_width);
 
     // Build items bottom-first, parallel arrived_at and height
-    let mut items: Vec<ListItem<'static>> = Vec::new();
+    let mut items: Vec<ChatItem> = Vec::new();
     let mut items_ats: Vec<u64> = Vec::new();
     let mut heights: Vec<usize> = Vec::new();
     let mut images: Vec<Vec<ImagePlacement>> = Vec::new();
@@ -430,17 +487,30 @@ fn build_candidates(
         let prev_msg = candidates.peek();
         let date_division = display_date_line(
             msg.arrived_at,
-            prev_msg.map(|(_, msg)| msg.arrived_at),
+            // The first visible row is not necessarily the start of a day.
+            prev_msg
+                .map(|(_, msg)| msg.arrived_at)
+                .or_else(|| history.next().map(|m| m.arrived_at)),
             width,
         );
 
         let new_messages_division =
             (unread_messages > 0 && unread_messages == idx + 1).then(|| {
-                "-".repeat(prefix_width)
-                    + "new messages"
-                    + &"-".repeat(width.saturating_sub(prefix_width))
+                format!(
+                    "{:─^width$}",
+                    if width < 14 {
+                        " New "
+                    } else {
+                        " New messages "
+                    }
+                )
             });
-        let show_receipt = ShowReceipt::from_msg(msg, app.user_id, app.config.show_receipts);
+        let starts_section = date_division.is_some() || new_messages_division.is_some();
+        let show_receipt = ShowReceipt::from_msg(
+            msg,
+            app.user_id,
+            app.config.show_receipts && prefix_width > 0,
+        );
 
         if let Some(mut lines) = message_lines(
             &names,
@@ -456,7 +526,12 @@ fn build_candidates(
         ) {
             let placements = add_image_rows(app, msg, prefix_width, width, height, &mut lines);
             heights.push(lines.len());
-            items.push(ListItem::new(Text::from(lines)));
+            items.push(ChatItem {
+                lines,
+                sender: msg.from_id,
+                at: msg.arrived_at,
+                starts_section,
+            });
             items_ats.push(msg.arrived_at);
             images.push(placements);
         }
@@ -633,18 +708,28 @@ fn message_lines(
 ) -> Option<Vec<Line<'static>>> {
     let receipt = Span::styled(
         display_receipt(msg.receipt, show_receipt),
-        Style::default().fg(Color::Yellow),
+        Style::default().fg(Color::Cyan),
     );
 
     let time = Span::styled(
-        display_time(msg.arrived_at),
-        Style::default().fg(Color::Yellow),
+        if prefix.is_empty() {
+            String::new()
+        } else {
+            display_time(msg.arrived_at)
+        },
+        Style::default().fg(Color::DarkGray),
     );
 
     let (from, from_color) = names.resolve(msg.from_id);
 
+    let max_author_width = width.saturating_sub(prefix.len() + 4);
+    let from = if from.width() > max_author_width {
+        ellipsize(&from, max_author_width)
+    } else {
+        from.into_owned()
+    };
     let from_width = from.width();
-    let from = Span::styled(from.into_owned(), Style::default().fg(from_color));
+    let from = Span::styled(from, Style::default().fg(from_color));
     let delimiter = Span::from(": ");
 
     // collect message text
@@ -669,10 +754,10 @@ fn message_lines(
 
     let mut spans: Vec<Line> = vec![];
     if let Some(date_division) = date_division {
-        spans.push(Line::from(date_division));
+        spans.push(Line::from(date_division).dark_gray());
     }
     if let Some(unread_messages_division) = unread_messages_division {
-        spans.push(Line::from(unread_messages_division));
+        spans.push(Line::from(unread_messages_division).cyan());
     }
 
     // prepend quote if any
@@ -801,8 +886,20 @@ fn display_date_line(
         previous_msg_timestamp.map(|t| utc_timestamp_msec_to_local(t).num_days_from_ce());
 
     if Some(current_msg_day) != previous_msg_day {
-        let date = format!("{:=^width$}", local_time.format(" %A, %x "));
-        Some(date)
+        let today = chrono::Local::now().date_naive();
+        let date = if local_time.date_naive() == today {
+            "Today".to_owned()
+        } else if Some(local_time.date_naive()) == today.pred_opt() {
+            "Yesterday".to_owned()
+        } else {
+            local_time.format("%a, %-d %b %Y").to_string()
+        };
+        let label = if date.len() + 2 <= width {
+            format!(" {date} ")
+        } else {
+            local_time.format(" %-d %b ").to_string()
+        };
+        (label.width() <= width).then(|| format!("{label:─^width$}"))
     } else {
         None
     }
@@ -1140,10 +1237,10 @@ mod tests {
 
         let expected = ListItem::new(Text::from(vec![
             Line::from(vec![
-                Span::styled("", Style::default().fg(Color::Yellow)),
+                Span::styled("", Style::default().fg(Color::Cyan)),
                 Span::styled(
                     display_time(msg.arrived_at),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled("boxdot", Style::default().fg(Color::Green)),
                 Span::raw(": "),
@@ -1179,10 +1276,10 @@ mod tests {
 
         let expected = ListItem::new(Text::from(vec![
             Line::from(vec![
-                Span::styled("", Style::default().fg(Color::Yellow)),
+                Span::styled("", Style::default().fg(Color::Cyan)),
                 Span::styled(
                     display_time(msg.arrived_at),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled("boxdot", Style::default().fg(Color::Green)),
                 Span::raw(": "),
@@ -1220,10 +1317,10 @@ mod tests {
 
         let expected = ListItem::new(Text::from(vec![
             Line::from(vec![
-                Span::styled("", Style::default().fg(Color::Yellow)),
+                Span::styled("", Style::default().fg(Color::Cyan)),
                 Span::styled(
                     display_time(msg.arrived_at),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled("boxdot", Style::default().fg(Color::Green)),
                 Span::raw(": "),
@@ -1261,10 +1358,10 @@ mod tests {
 
         let expected = ListItem::new(Text::from(vec![
             Line::from(vec![
-                Span::styled("", Style::default().fg(Color::Yellow)),
+                Span::styled("", Style::default().fg(Color::Cyan)),
                 Span::styled(
                     display_time(msg.arrived_at),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled("boxdot", Style::default().fg(Color::Green)),
                 Span::raw(": "),
@@ -1303,10 +1400,10 @@ mod tests {
 
         let expected = ListItem::new(Text::from(vec![
             Line::from(vec![
-                Span::styled("", Style::default().fg(Color::Yellow)),
+                Span::styled("", Style::default().fg(Color::Cyan)),
                 Span::styled(
                     display_time(msg.arrived_at),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled("boxdot", Style::default().fg(Color::Green)),
                 Span::raw(": "),
@@ -1347,10 +1444,10 @@ mod tests {
         );
 
         let expected = ListItem::new(Text::from(vec![Line::from(vec![
-            Span::styled("", Style::default().fg(Color::Yellow)),
+            Span::styled("", Style::default().fg(Color::Cyan)),
             Span::styled(
                 display_time(msg.arrived_at),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(Color::DarkGray),
             ),
             Span::styled("boxdot", Style::default().fg(Color::Green)),
             Span::raw(": "),
@@ -1382,10 +1479,10 @@ mod tests {
         );
 
         let expected = ListItem::new(Text::from(vec![Line::from(vec![
-            Span::styled("○ ", Style::default().fg(Color::Yellow)),
+            Span::styled("○ ", Style::default().fg(Color::Cyan)),
             Span::styled(
                 display_time(msg.arrived_at),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(Color::DarkGray),
             ),
             Span::styled("boxdot", Style::default().fg(Color::Green)),
             Span::raw(": "),
@@ -1417,10 +1514,10 @@ mod tests {
         );
 
         let expected = ListItem::new(Text::from(vec![Line::from(vec![
-            Span::styled("◉ ", Style::default().fg(Color::Yellow)),
+            Span::styled("◉ ", Style::default().fg(Color::Cyan)),
             Span::styled(
                 display_time(msg.arrived_at),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(Color::DarkGray),
             ),
             Span::styled("boxdot", Style::default().fg(Color::Green)),
             Span::raw(": "),
@@ -1452,10 +1549,10 @@ mod tests {
         );
 
         let expected = ListItem::new(Text::from(vec![Line::from(vec![
-            Span::styled("● ", Style::default().fg(Color::Yellow)),
+            Span::styled("● ", Style::default().fg(Color::Cyan)),
             Span::styled(
                 display_time(msg.arrived_at),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(Color::DarkGray),
             ),
             Span::styled("boxdot", Style::default().fg(Color::Green)),
             Span::raw(": "),
@@ -1487,10 +1584,10 @@ mod tests {
         );
 
         let expected = ListItem::new(Text::from(vec![Line::from(vec![
-            Span::styled("", Style::default().fg(Color::Yellow)),
+            Span::styled("", Style::default().fg(Color::Cyan)),
             Span::styled(
                 display_time(msg.arrived_at),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(Color::DarkGray),
             ),
             Span::styled("boxdot", Style::default().fg(Color::Green)),
             Span::raw(": "),
@@ -1524,10 +1621,10 @@ mod tests {
         );
 
         let expected = ListItem::new(Text::from(vec![Line::from(vec![
-            Span::styled("  ", Style::default().fg(Color::Yellow)),
+            Span::styled("  ", Style::default().fg(Color::Cyan)),
             Span::styled(
                 display_time(msg.arrived_at),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(Color::DarkGray),
             ),
             Span::styled("boxdot", Style::default().fg(Color::Green)),
             Span::raw(": "),
@@ -1574,10 +1671,10 @@ mod tests {
 
         let expected = ListItem::new(Text::from(vec![
             Line::from(vec![
-                Span::styled("  ", Style::default().fg(Color::Yellow)),
+                Span::styled("  ", Style::default().fg(Color::Cyan)),
                 Span::styled(
                     display_time(msg.arrived_at),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled("boxdot", Style::default().fg(Color::Green)),
                 Span::raw(": "),
@@ -1586,6 +1683,85 @@ mod tests {
             Line::from(vec![Span::raw("                  @boxdot . End")]),
         ]));
         assert_eq!(rendered, Some(expected));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_visible_messages_without_losing_receipts_or_selection() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, _, _) = crate::app::tests::test_app().await;
+        let channel = app.selected_channel_id().unwrap();
+        let contact = channel.user().unwrap();
+        app.config.aliases.insert(
+            contact.to_string(),
+            String::from("Rich").try_into().unwrap(),
+        );
+        app.channels.items[0].unread_messages = 2;
+        let me = app.user_id;
+        for (at, from_id, text) in [
+            (1_000, contact, "one"),
+            (2_000, contact, "two"),
+            (302_000, contact, "three"),
+            (303_000, me, "four"),
+            (304_000, me, "five"),
+            (305_000, me, "six"),
+            (306_000, me, "seven"),
+        ] {
+            app.store_message(
+                channel,
+                Message {
+                    arrived_at: at,
+                    from_id,
+                    message: Some(text.into()),
+                    receipt: Receipt::Read,
+                    ..test_message()
+                },
+            );
+        }
+        let render = |app: &mut App, height| {
+            let mut terminal = Terminal::new(TestBackend::new(64, height)).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(64)
+                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let rows = render(&mut app, 20);
+        let row = |text: &str| rows.iter().find(|line| line.contains(text)).unwrap();
+        assert!(row("one").contains("Rich: one"));
+        assert!(!row("two").contains("Rich"));
+        assert_eq!(row("one").find("one"), row("two").find("two"));
+        assert!(row("three").contains("Rich: three")); // five-minute gap
+        assert!(row("four").contains("Tyler Durden: four")); // different sender
+        assert!(row("five").contains('●') && !row("five").contains("Tyler"));
+        assert!(row("six").contains("Tyler Durden: six")); // unread boundary
+        assert!(!row("seven").contains("Tyler"));
+        assert!(
+            render(&mut app, 6)
+                .iter()
+                .any(|row| row.contains("Tyler Durden: seven"))
+        );
+        app.positions.entry(channel).or_default().selected = Some(306_000);
+        assert!(
+            render(&mut app, 20)
+                .iter()
+                .any(|row| row.contains("Tyler Durden: seven"))
+        );
+    }
+
+    #[test]
+    fn redrawing_a_heart_reaction_does_not_shift_the_bracket() {
+        // The previous text forces a change under both halves of the heart.
+        let old = Buffer::with_lines(["abcd"]);
+        let mut new = Buffer::with_lines(["[❤️]"]);
+        fix_emoji_redraw(&mut new, old.area);
+        let updates: Vec<_> = old
+            .diff_iter(&new)
+            .map(|(x, _, cell)| (x, cell.symbol()))
+            .collect();
+        assert_eq!(updates, [(0, "["), (1, "❤️"), (3, "]")]);
     }
 
     #[test]
@@ -1613,10 +1789,10 @@ mod tests {
 
         let expected = ListItem::new(Text::from(vec![
             Line::from(vec![
-                Span::styled("", Style::default().fg(Color::Yellow)),
+                Span::styled("", Style::default().fg(Color::Cyan)),
                 Span::styled(
                     display_time(msg.arrived_at),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled("boxdot", Style::default().fg(Color::Green)),
                 Span::raw(": "),
@@ -1652,12 +1828,12 @@ mod tests {
         );
 
         let expected = ListItem::new(Text::from(vec![
-            Line::from(division),
+            Line::from(division).cyan(),
             Line::from(vec![
-                Span::styled("", Style::default().fg(Color::Yellow)),
+                Span::styled("", Style::default().fg(Color::Cyan)),
                 Span::styled(
                     display_time(msg.arrived_at),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled("boxdot", Style::default().fg(Color::Green)),
                 Span::raw(": "),
@@ -1747,7 +1923,7 @@ mod image_tests {
             .find(|&x| buffer[(x, link_row)].symbol() == "<")
             .unwrap();
         assert_eq!(left, text_column);
-        let input_row = find_row(&buffer, "Input").unwrap();
+        let input_row = find_row(&buffer, " Message ").unwrap();
         assert!(top + 10 < input_row, "image above the input box");
     }
 }

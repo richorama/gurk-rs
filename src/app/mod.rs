@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use itertools::Itertools;
@@ -30,10 +30,14 @@ use presage::proto::data_message::Sticker;
 mod channel;
 mod input;
 mod message;
+mod nickname;
+pub(crate) use nickname::NicknameEditor;
 mod window;
 
 pub struct App {
     pub config: Config,
+    pub config_path: Option<PathBuf>,
+    pub(crate) nickname: Option<NicknameEditor>,
     signal_manager: Box<dyn SignalManager>,
     pub storage: Box<dyn Storage>,
     /// List of channels in memory
@@ -104,6 +108,9 @@ impl App {
         let images = ImageCache::new(config.image_height, event_tx.clone());
 
         let mut app = Self {
+            show_channel_list: config.show_channel_list,
+            config_path: None,
+            nickname: None,
             config,
             signal_manager,
             user_id,
@@ -116,7 +123,6 @@ impl App {
             should_clear: false,
             open_editor_requested: false,
             display_help: false,
-            show_channel_list: true,
             receipt_handler: ReceiptHandler::new(),
             input: Default::default(),
             drafts: BTreeMap::new(),
@@ -142,14 +148,15 @@ impl App {
 
     /// Resolve and cache all user names for the known user channels
     pub async fn populate_names_cache(&self) {
-        let mut names_cache = BTreeMap::new();
-        for user_id in self
-            .channels()
-            .iter()
-            .filter_map(|channel| channel.id.user())
-        {
-            if let Some(name) = self.resolve_name(user_id).await {
-                names_cache.insert(user_id, name);
+        // Include known group members who have no direct conversation.
+        let mut names_cache: BTreeMap<_, _> = self.storage.names().collect();
+        for channel in self.channels() {
+            if let Some(id) = channel.id.user() {
+                let name = self
+                    .resolve_name(id)
+                    .await
+                    .unwrap_or_else(|| channel.name.clone());
+                names_cache.insert(id, name);
             }
         }
         let mut cache = self.names_cache.take().unwrap_or_default();
@@ -158,7 +165,9 @@ impl App {
     }
 
     pub fn get_input(&mut self) -> &mut Input {
-        if self.select_channel.is_shown {
+        if let Some(editor) = &mut self.nickname {
+            &mut editor.input
+        } else if self.select_channel.is_shown {
             &mut self.select_channel.input
         } else {
             &mut self.input
@@ -209,7 +218,21 @@ impl App {
         }
     }
 
-    /// Returns the name of a user by their ID from the cache without resolving it.
+    // Only apply aliases for display. The cache and persisted contact names stay canonical.
+    fn display_name<'a>(&'a self, id: Uuid, name: &'a str) -> &'a str {
+        let aliases = &self.config.aliases;
+        if id == self.user_id || aliases.is_empty() {
+            return name;
+        }
+        let mut buffer = Uuid::encode_buffer();
+        let key: &str = id.as_hyphenated().encode_lower(&mut buffer);
+        aliases
+            .get(key)
+            .or_else(|| aliases.get(name))
+            .map_or(name, AsRef::as_ref)
+    }
+
+    /// Returns the display name of a user from the cache without resolving it.
     pub fn name_by_id_cached(&self, id: Uuid) -> String {
         if self.user_id == id {
             // it's me
@@ -217,7 +240,10 @@ impl App {
         };
 
         let cache = self.names_cache.take().unwrap_or_default();
-        let name = cache.get(&id).cloned().unwrap_or_else(|| id.to_string());
+        let name = match cache.get(&id) {
+            Some(name) => self.display_name(id, name).to_owned(),
+            None => self.display_name(id, &id.to_string()).to_owned(),
+        };
         self.names_cache.replace(Some(cache));
         name
     }
@@ -512,6 +538,141 @@ pub(crate) mod tests {
         app.channels.state.select(Some(0));
 
         (app, events, sent_messages)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn next_unread_skips_read_chats_wraps_and_keeps_drafts() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _, _) = test_app().await;
+        let jump = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT);
+        let first = app.selected_channel_id().unwrap();
+        app.input.put_char('A');
+        app.on_key(jump).await.unwrap();
+        assert_eq!(app.selected_channel_id(), Some(first));
+        assert_eq!(app.input.data, "A");
+        let mut other = app.channels()[0].clone();
+        other.id = Uuid::new_v4().into();
+        other.unread_messages = 0;
+        app.store_channel(other.clone());
+        other.id = Uuid::new_v4().into();
+        other.unread_messages = 3;
+        app.store_channel(other.clone());
+        app.on_key(jump).await.unwrap();
+        assert_eq!(app.selected_channel_id(), Some(other.id));
+        assert!(app.input.is_empty());
+        assert_eq!(app.channels()[0].unread_messages, 0);
+        app.channels.items[0].unread_messages = 2;
+        app.on_key(jump).await.unwrap();
+        assert_eq!(app.selected_channel_id(), Some(first));
+        assert_eq!(app.input.data, "A");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nickname_edits_only_the_contact_and_never_sends() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _, sent) = test_app().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.toml");
+        let original = "# keep me\n[user]\ndisplay_name = 'Me'\n[aliases]\nOther = 'O'\n";
+        std::fs::write(&path, original).unwrap();
+        app.config_path = Some(path.clone());
+        let id = app.selected_channel().unwrap().user_id().unwrap();
+        let edit = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.input.put_char('!');
+        app.on_key(edit).await.unwrap();
+        assert!(app.is_editing_nickname());
+        app.on_key(key(KeyCode::Char('x'))).await.unwrap();
+        app.on_key(key(KeyCode::Esc)).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        app.on_key(edit).await.unwrap();
+        for c in "Ríçh".chars() {
+            app.on_key(key(KeyCode::Char(c))).await.unwrap();
+        }
+        app.on_key(key(KeyCode::Enter)).await.unwrap();
+        assert_eq!(app.name_by_id_cached(id), "Ríçh");
+        let saved = Config::load(&path).unwrap().config;
+        assert_eq!(saved.aliases[&id.to_string()].as_ref(), "Ríçh");
+        assert_eq!(saved.aliases["Other"].as_ref(), "O");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("# keep me")
+        );
+        app.on_key(edit).await.unwrap();
+        assert_eq!(app.get_input().data, "Ríçh");
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        app.on_key(key(KeyCode::Enter)).await.unwrap();
+        assert!(
+            !Config::load(&path)
+                .unwrap()
+                .config
+                .aliases
+                .contains_key(&id.to_string())
+        );
+        assert_eq!(app.input.data, "!");
+        assert!(sent.borrow().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_nickname_save_keeps_the_editor_open() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _, _) = test_app().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.toml");
+        std::fs::write(&path, "invalid [").unwrap();
+        app.config_path = Some(path.clone());
+        app.edit_nickname();
+        app.get_input().put_char('X');
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(app.nickname.as_ref().unwrap().error.is_some());
+        assert!(app.config.aliases.is_empty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid [");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn channel_list_starts_hidden_and_alt_l_toggles_it() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (mut app, _, _) = test_app().await;
+        assert!(!app.is_channel_list_shown());
+        let key = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT);
+        app.on_key(key).await.unwrap();
+        assert!(app.is_channel_list_shown());
+        app.on_key(key).await.unwrap();
+        assert!(!app.is_channel_list_shown());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aliases_are_local_and_searchable_by_both_names() {
+        let (mut app, _, _) = test_app().await;
+        let id = app.channels()[0].user_id().unwrap();
+        let name = "Richard Example";
+        app.storage.store_name(id, name);
+        app.ensure_contact_channel_exists(id, name).await;
+        app.populate_names_cache().await;
+        app.config
+            .aliases
+            .insert(name.into(), String::from("Rich").try_into().unwrap());
+        assert_eq!(app.name_by_id_cached(id), "Rich");
+        assert_eq!(app.channel_name(&app.channels()[0]), "Rich");
+        let mut popup = SelectChannel::new(&app);
+        for query in ["rich", "EXAMPLE"] {
+            popup.input.data = query.into();
+            assert_eq!(popup.filtered_names().collect::<Vec<_>>(), ["Rich"]);
+        }
+        app.config
+            .aliases
+            .insert(id.to_string(), String::from("Rick").try_into().unwrap());
+        assert_eq!(app.name_by_id_cached(id), "Rick");
+        assert_eq!(app.name_by_id(id).await, name);
+        assert_eq!(app.storage.channel(id.into()).unwrap().name, name);
+        app.config.aliases.clear();
+        assert_eq!(app.name_by_id_cached(id), name);
     }
 
     #[tokio::test(flavor = "multi_thread")]

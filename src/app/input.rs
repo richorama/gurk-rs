@@ -67,7 +67,7 @@ impl App {
             }
             Command::ToggleChannelModal => {
                 if !self.select_channel.is_shown {
-                    self.select_channel.reset(&*self.storage);
+                    self.select_channel = crate::channels::SelectChannel::new(self);
                 }
                 self.select_channel.is_shown = !self.select_channel.is_shown;
             }
@@ -108,6 +108,8 @@ impl App {
             }
             Command::ToggleMuteChannel => self.toggle_mute_channel(),
             Command::ToggleChannelList => self.toggle_channel_list(),
+            Command::NextUnread => self.select_next_unread(),
+            Command::EditNickname => self.edit_nickname(),
             Command::OpenEditor => {
                 self.open_editor_requested = true;
             }
@@ -117,6 +119,10 @@ impl App {
     }
 
     pub async fn on_key(&mut self, key: KeyEvent) -> anyhow::Result<()> {
+        if self.is_editing_nickname() {
+            self.nickname_key(key);
+            return Ok(());
+        }
         if key.code == KeyCode::Tab
             && !self.select_channel.is_shown
             && self.input.try_complete_emoji()

@@ -549,7 +549,8 @@ impl App {
                 self.update_channel_expire_timer(channel_id, expire_timer);
 
                 if !channel_muted {
-                    self.notify_about_message(&from, body.as_deref(), attachment_pointers.len());
+                    let from = self.display_name(sender.raw_uuid(), &from);
+                    self.notify_about_message(from, body.as_deref(), attachment_pointers.len());
                 }
 
                 // Send "Delivered" receipt
@@ -752,7 +753,7 @@ impl App {
         self.store_message(message_id.channel_id, message);
     }
 
-    fn notify_about_message(&mut self, from: &str, body: Option<&str>, num_attachments: usize) {
+    fn notify_about_message(&self, from: &str, body: Option<&str>, num_attachments: usize) {
         let attachments_text = notification_text_for_attachments(num_attachments);
         let notification = [body, attachments_text.as_deref()]
             .into_iter()
@@ -964,6 +965,7 @@ impl App {
             let channel_name = channel.name.clone();
 
             let sender_name = self.name_by_id(sender_uuid).await;
+            let sender_name = self.display_name(sender_uuid, &sender_name);
             let summary = if let ChannelId::Group(_) = channel_id {
                 Cow::from(format!("{sender_name} in {channel_name}"))
             } else {

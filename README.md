@@ -117,6 +117,9 @@ libraries that are not available on crates.io.
   * `ctrl+j / Up` Select previous channel.
   * `ctrl+k / Down` Select next channel.
   * `ctrl+p` Open / close channel selection popup.
+  * `alt+l` Show or hide the channel list (hidden on startup by default).
+  * `alt+u` Jump to the next unread chat, wrapping around the list. The header counts other unread chats, not messages.
+  * `alt+n` Edit a contact’s local nickname in a direct chat.
   * `alt+m` Toggle mute for the selected channel (silences notifications; muted channels are marked with `[M]`).
 * Clipboard
   * `alt+y` Copy selected message to clipboard.
@@ -124,6 +127,12 @@ libraries that are not available on crates.io.
   * `esc` Close help panel.
   * `ctrl+j / Up / PgUp` Previous line
   * `ctrl+k / Down / PgDown` Next line
+
+## Message grouping
+
+Consecutive messages from the same person less than five minutes apart share a name
+and timestamp. The first visible message and messages after a day or unread divider
+always start a new group. Select a message with `Alt+Up` or `Alt+Down` to see its time.
 
 ## File Uploads
   * `file:///path/to/file` Upload File "file" at path "/path/to/"
@@ -137,6 +146,28 @@ lines is configured with `image_height` in `gurk.toml` (default `10`); `image_he
 inline images.
 
 ## Configuration
+
+### Channel list and contact aliases
+
+Gurk starts with the channel list hidden. Press `Alt+L` to toggle it, or set
+`show_channel_list = true` **before the first table header** in `gurk.toml` to start with it open.
+
+In a direct chat, press `Alt+N`, type a nickname, and press `Enter` to save it locally.
+`Esc` cancels. Clear the field (`Ctrl+U` from the end) and press `Enter` to remove the
+contact-specific override. The editor updates the contact’s UUID entry in the active
+`gurk.toml` and applies the change immediately. It does not rename groups or Note to self.
+
+Alternatively, add an `[aliases]` table to `gurk.toml` and restart Gurk:
+
+```toml
+[aliases]
+"Richard Example" = "Rich"
+```
+
+Names match exactly, so a name alias applies to everyone with that name. To distinguish
+contacts, use a lowercase, hyphenated Signal UUID as the key instead. UUID aliases take
+priority. Aliases only affect local display and notifications, not Signal profiles or stored
+contact names. The `Ctrl+P` picker accepts both the nickname and the original channel name.
 
 ### Command-line options
 
@@ -187,6 +218,9 @@ binding if it exists in the given mode. Configuration troubleshooted by running
 help
 quit
 toggle_channel_modal
+toggle_channel_list
+next_unread
+edit_nickname
 toggle_multiline
 react
 scroll help up|down entry

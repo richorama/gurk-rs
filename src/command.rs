@@ -229,6 +229,10 @@ pub enum Command {
     ToggleMuteChannel,
     #[strum(props(desc = "Toggle channel list pane visibility"))]
     ToggleChannelList,
+    #[strum(props(desc = "Jump to the next unread conversation"))]
+    NextUnread,
+    #[strum(props(desc = "Set a local nickname in a direct chat"))]
+    EditNickname,
     // ReplyMessage,
     #[strum(props(desc = "Open external editor to compose a message"))]
     OpenEditor,
@@ -499,6 +503,8 @@ delete = "delete_character next"
 tab = "react"
 alt-m = "toggle_mute_channel"
 alt-l = "toggle_channel_list"
+alt-u = "next_unread"
+alt-n = "edit_nickname"
 ctrl-o = "open_editor"
 
 [message_selected]
