@@ -2,6 +2,7 @@
 //!
 //! Also contains helpers for computing coordinates (for clicking)
 
+mod chrome;
 mod coords;
 mod draw;
 mod name_resolver;

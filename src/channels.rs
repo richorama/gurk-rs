@@ -2,9 +2,9 @@ use std::cmp::Reverse;
 
 use ratatui::widgets::ListState;
 
+use crate::app::App;
 use crate::data::ChannelId;
 use crate::input::Input;
-use crate::storage::Storage;
 
 #[derive(Default)]
 pub(crate) struct SelectChannel {
@@ -18,29 +18,34 @@ pub(crate) struct SelectChannel {
 pub(crate) struct ItemData {
     pub channel_id: ChannelId,
     pub name: String,
+    original_name: String,
 }
 
 impl SelectChannel {
-    pub fn reset(&mut self, storage: &dyn Storage) {
-        self.input.take();
-        self.state = Default::default();
-
-        let items = storage.channels().into_iter().map(|channel| ItemData {
-            channel_id: channel.id,
-            name: channel.name.clone(),
-        });
-        self.items.clear();
-        self.items.extend(items);
+    pub fn new(app: &App) -> Self {
+        let mut items: Vec<_> = app
+            .channels()
+            .iter()
+            .map(|channel| ItemData {
+                channel_id: channel.id,
+                name: app.channel_name(channel).into_owned(),
+                original_name: channel.name.clone(),
+            })
+            .collect();
 
         // sort_by_cached_key: the key hits the storage, evaluate it once per channel
-        self.items.sort_by_cached_key(|item| {
-            let last_message_arrived_at = storage
+        items.sort_by_cached_key(|item| {
+            let last_message_arrived_at = app
+                .storage
                 .last_message(item.channel_id)
                 .map(|message| message.arrived_at);
             (Reverse(last_message_arrived_at), item.name.clone())
         });
 
-        self.filtered_index.clear();
+        Self {
+            items,
+            ..Self::default()
+        }
     }
 
     pub fn prev(&mut self) {
@@ -58,11 +63,10 @@ impl SelectChannel {
     }
 
     fn filter_by_input(&mut self) {
+        let query = self.input.data.to_lowercase();
         let index = self.items.iter().enumerate().filter_map(|(idx, item)| {
-            if item
-                .name
-                .to_ascii_lowercase()
-                .contains(&self.input.data.to_ascii_lowercase())
+            if item.name.to_lowercase().contains(&query)
+                || item.original_name.to_lowercase().contains(&query)
             {
                 Some(idx)
             } else {

@@ -71,6 +71,22 @@ impl App {
         self.on_channel_changed();
     }
 
+    pub(super) fn select_next_unread(&mut self) {
+        let selected = self.channels.state.selected();
+        let count = self.channels.items.len();
+        let start = selected.map_or(0, |i| i + 1);
+        let next = (start..count)
+            .chain(0..selected.unwrap_or(0))
+            .find(|&i| self.channels.items[i].unread_messages > 0);
+        if let Some(index) = next {
+            self.reset_unread_messages();
+            let old = self.selected_channel_id();
+            self.channels.state.select(Some(index));
+            self.swap_channel_draft(old, self.selected_channel_id());
+            self.on_channel_changed();
+        }
+    }
+
     pub fn select_next_channel(&mut self) {
         self.reset_unread_messages();
         let old = self.selected_channel_id();

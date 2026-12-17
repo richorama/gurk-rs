@@ -495,7 +495,8 @@ impl App {
 
                 let attachments = self.save_attachments(attachment_pointers).await;
                 if !channel_muted {
-                    self.notify_about_message(&from, body.as_deref(), &attachments);
+                    let from = self.display_name(sender.raw_uuid(), &from);
+                    self.notify_about_message(from, body.as_deref(), &attachments);
                 }
 
                 // Send "Delivered" receipt
@@ -640,7 +641,7 @@ impl App {
         Ok(())
     }
 
-    fn notify_about_message(&mut self, from: &str, body: Option<&str>, attachments: &[Attachment]) {
+    fn notify_about_message(&self, from: &str, body: Option<&str>, attachments: &[Attachment]) {
         let attachments_text = notification_text_for_attachments(attachments);
         let notification = [body, attachments_text.as_deref()]
             .into_iter()
@@ -847,6 +848,7 @@ impl App {
             let channel_name = channel.name.clone();
 
             let sender_name = self.name_by_id(sender_uuid).await;
+            let sender_name = self.display_name(sender_uuid, &sender_name);
             let summary = if let ChannelId::Group(_) = channel_id {
                 Cow::from(format!("{sender_name} in {channel_name}"))
             } else {

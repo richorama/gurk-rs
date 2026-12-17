@@ -43,7 +43,7 @@ const SAVE_BUDGET: Duration = Duration::from_millis(1000);
 const RECEIPT_BUDGET: Duration = Duration::from_millis(RECEIPT_TICK_PERIOD * 1000 / TARGET_FPS);
 
 #[derive(Debug, Parser)]
-#[command(author, version, about, long_about = None)]
+#[command(author, version = concat!(env!("CARGO_PKG_VERSION"), " (signal-fork)"), about, long_about = None)]
 struct Args {
     /// Enables logging to `gurk.log` in the current working directory according to RUST_LOG
     #[arg(short, long = "verbose")]
@@ -91,14 +91,13 @@ fn main() -> anyhow::Result<()> {
 
     log_panics::init();
 
-    let (mut config, passphrase) = match args
-        .config
-        .take()
+    let config_path = args.config.take().or_else(gurk::config::installed_config);
+    let (mut config, passphrase) = match config_path
+        .as_deref()
         .map(|p| {
-            Config::load(&p).with_context(|| format!("failed to load config from {}", p.display()))
+            Config::load(p).with_context(|| format!("failed to load config from {}", p.display()))
         })
         .transpose()?
-        .or(Config::load_installed().context("failed to load config")?)
     {
         Some(config) => {
             let mut config = config.report_deprecated_keys();
@@ -124,7 +123,12 @@ fn main() -> anyhow::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(run(config, passphrase, args.relink))
+    runtime.block_on(run(
+        config,
+        passphrase,
+        args.relink,
+        config_path.or_else(gurk::config::installed_config),
+    ))
 }
 
 async fn is_online() -> bool {
@@ -148,7 +152,12 @@ pub enum Event {
     AppEvent(gurk::event::Event),
 }
 
-async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Result<()> {
+async fn run(
+    config: Config,
+    passphrase: Passphrase,
+    relink: bool,
+    config_path: Option<PathBuf>,
+) -> anyhow::Result<()> {
     fs::create_dir_all(&config.data_dir).context("could not create data dir")?;
     let local_pool = LocalPool::new();
 
@@ -176,6 +185,7 @@ async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Re
     sync_from_signal(&*signal_manager, &mut *storage).await;
 
     let (mut app, mut app_events) = App::try_new(config, signal_manager.clone_boxed(), storage)?;
+    app.config_path = config_path;
     app.populate_names_cache().await;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(100);
@@ -326,8 +336,9 @@ async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Re
                     app.expire_messages();
                 }
             }
+            Some(Event::Click(_)) if app.is_editing_nickname() => {}
             Some(Event::Click(event)) => match event.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
+                MouseEventKind::Down(MouseButton::Left) if app.is_channel_list_shown() => {
                     let col = event.column;
                     let row = event.row;
                     if let Some(channel_idx) =
@@ -344,8 +355,9 @@ async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Re
                     }
                 }
                 MouseEventKind::ScrollUp => {
-                    if event.column
-                        < terminal.get_frame().area().width / ui::CHANNEL_VIEW_RATIO as u16
+                    if app.is_channel_list_shown()
+                        && event.column
+                            < terminal.get_frame().area().width / ui::CHANNEL_VIEW_RATIO as u16
                     {
                         app.select_previous_channel()
                     } else {
@@ -353,8 +365,9 @@ async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Re
                     }
                 }
                 MouseEventKind::ScrollDown => {
-                    if event.column
-                        < terminal.get_frame().area().width / ui::CHANNEL_VIEW_RATIO as u16
+                    if app.is_channel_list_shown()
+                        && event.column
+                            < terminal.get_frame().area().width / ui::CHANNEL_VIEW_RATIO as u16
                     {
                         app.select_next_channel()
                     } else {
@@ -371,10 +384,11 @@ async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Re
             )) => app.on_key(event).await?,
             Some(Event::Input(..)) => {}
             Some(Event::Paste(content)) => {
-                let multi_line_state = app.is_multiline_input;
-                app.is_multiline_input = true;
-                content.chars().for_each(|c| app.get_input().put_char(c));
-                app.is_multiline_input = multi_line_state;
+                let nickname = app.is_editing_nickname();
+                let input = app.get_input();
+                for c in content.chars().filter(|c| !nickname || !c.is_control()) {
+                    input.put_char(c);
+                }
             }
             Some(Event::Message(content)) => {
                 if let Err(e) = app.on_message(content).await {
