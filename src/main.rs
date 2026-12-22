@@ -1,9 +1,7 @@
 //! Signal Messenger client for terminal
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use std::fs;
 use std::io::Write as _;
@@ -28,12 +26,13 @@ use gurk::{
 };
 use gurk::{signal, ui};
 use presage::libsignal_service::content::Content;
+use presage::model::messages::Received;
 use ratatui::{
     Terminal,
     backend::{Backend, ClearType, CrosstermBackend},
 };
-use tokio::{runtime, select};
-use tokio_stream::StreamExt;
+use tokio::{runtime, select, sync::mpsc, time::Instant};
+use tokio_stream::{Stream, StreamExt};
 use tracing::{debug, error, info, warn};
 use url::Url;
 
@@ -141,7 +140,7 @@ async fn is_online() -> bool {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Event {
-    Redraw,
+    CatchingUp(bool),
     Click(MouseEvent),
     Input(KeyEvent),
     Paste(String),
@@ -151,6 +150,56 @@ pub enum Event {
     ContactSynced(DateTime<Utc>),
     Tick,
     AppEvent(gurk::event::Event),
+}
+
+impl Event {
+    fn requests_redraw(&self, catching_up: bool) -> bool {
+        !catching_up
+            || matches!(
+                self,
+                Self::CatchingUp(_)
+                    | Self::Input(_)
+                    | Self::Paste(_)
+                    | Self::Click(_)
+                    | Self::Resize { .. }
+            )
+    }
+}
+
+// Send queue boundaries through the same FIFO as the messages so the UI resumes only
+// after it has applied every queued message, not just when Signal has downloaded them.
+async fn forward_messages(
+    mut messages: impl Stream<Item = Received> + Unpin,
+    tx: &mpsc::Sender<Event>,
+    backoff: &mut Backoff,
+) -> Result<(), mpsc::error::SendError<Event>> {
+    tx.send(Event::CatchingUp(true)).await?;
+    let mut catching_up = true;
+    while let Some(received) = messages.next().await {
+        let event = match received {
+            Received::Content(content) => Event::Message(content),
+            Received::QueueEmpty => {
+                catching_up = false;
+                Event::CatchingUp(false)
+            }
+            Received::Contacts { .. } => {
+                // TODO: <https://github.com/boxdot/gurk-rs/issues/349>
+                warn!("Received contacts, but not implemented yet");
+                continue;
+            }
+            Received::DecryptionError(service_id) => {
+                error!(?service_id, "Received decryption error");
+                continue;
+            }
+        };
+        backoff.reset();
+        tx.send(event).await?;
+    }
+    // A disconnect can interrupt catch-up before the queue-empty marker arrives.
+    if catching_up {
+        tx.send(Event::CatchingUp(false)).await?;
+    }
+    Ok(())
 }
 
 async fn run(
@@ -189,12 +238,12 @@ async fn run(
     app.config_path = config_path;
     app.populate_names_cache().await;
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(100);
+    let (tx, mut rx) = mpsc::channel::<Event>(100);
     let inner_tx = tx.clone();
     local_pool.spawn(move || async move {
         let mut backoff = Backoff::new();
         loop {
-            let mut messages = if !is_online().await {
+            let messages = if !is_online().await {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 continue;
             } else {
@@ -218,12 +267,11 @@ async fn run(
                 }
             };
 
-            while let Some(message) = messages.next().await {
-                backoff.reset();
-                inner_tx
-                    .send(Event::Message(message))
-                    .await
-                    .expect("logic error: events channel closed")
+            if forward_messages(messages, &inner_tx, &mut backoff)
+                .await
+                .is_err()
+            {
+                return;
             }
 
             let after = backoff.get();
@@ -285,9 +333,9 @@ async fn run(
     let mut event_reader_handle = spawn_event_reader();
 
     let mut res = Ok(()); // result on quit
-    let mut last_render_at = Instant::now();
+    let mut next_frame = Instant::now();
+    let mut redraw = true;
     let mut last_save_at = Instant::now();
-    let is_render_spawned = Arc::new(AtomicBool::new(false));
 
     let tick_tx = tx.clone();
     // Tick to trigger receipt sending
@@ -304,25 +352,8 @@ async fn run(
     let mut expire_tick_counter: u64 = 0;
 
     loop {
-        // render
-        let left_frame_budget = FRAME_BUDGET.checked_sub(last_render_at.elapsed());
-        if let Some(budget) = left_frame_budget {
-            // skip frames that render too fast
-            if !is_render_spawned.load(Ordering::Relaxed) {
-                let tx = tx.clone();
-                let is_render_spawned = is_render_spawned.clone();
-                is_render_spawned.store(true, Ordering::Relaxed);
-                tokio::spawn(async move {
-                    // Redraw message is needed to make sure that we render the skipped frame
-                    // if it was the last frame in the rendering budget window.
-                    tokio::time::sleep(budget).await;
-                    tx.send(Event::Redraw)
-                        .await
-                        .expect("logic error: events channel closed");
-                    is_render_spawned.store(false, Ordering::Relaxed);
-                });
-            }
-        } else {
+        if redraw && Instant::now() >= next_frame {
+            app.ensure_message_window_filled();
             if app.should_clear {
                 // Don't use Terminal::clear: it queries the cursor position, and the reply is
                 // consumed by the running event reader, so the query times out.
@@ -338,15 +369,22 @@ async fn run(
                 backend.write_all(image_commands.as_bytes())?;
                 std::io::Write::flush(backend)?;
             }
-            last_render_at = Instant::now();
+            next_frame = Instant::now() + FRAME_BUDGET;
+            redraw = false;
         }
 
         let event = select! {
+            // Wake for a pending frame even if no more events arrive.
+            _ = tokio::time::sleep_until(next_frame), if redraw => continue,
             v = rx.recv() => v,
             v = app_events.recv() => v.map(Event::AppEvent),
         };
 
+        if let Some(event) = &event {
+            redraw |= event.requests_redraw(app.catching_up);
+        }
         match event {
+            Some(Event::CatchingUp(active)) => app.catching_up = active,
             Some(Event::Tick) => {
                 app.step_receipts();
                 app.expire_typing_indicators();
@@ -416,7 +454,7 @@ async fn run(
                     error!("failed on incoming message: {}", e);
                 }
             }
-            Some(Event::Resize { .. }) | Some(Event::Redraw) => {
+            Some(Event::Resize { .. }) => {
                 // will just redraw the app
             }
             Some(Event::Quit(e)) => {
@@ -440,8 +478,6 @@ async fn run(
                 break;
             }
         }
-
-        app.ensure_message_window_filled();
 
         if app.open_editor_requested {
             app.open_editor_requested = false;
@@ -500,4 +536,71 @@ async fn run(
     terminal.show_cursor().unwrap();
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use presage::libsignal_service::{
+        content::{ContentBody, Metadata},
+        protocol::{DeviceId, ServiceId},
+    };
+    use uuid::Uuid;
+
+    fn message() -> Received {
+        let now = Utc::now();
+        Received::Content(Box::new(Content {
+            metadata: Metadata {
+                sender: ServiceId::Aci(Uuid::new_v4().into()),
+                destination: ServiceId::Aci(Uuid::new_v4().into()),
+                sender_device: DeviceId::new(1).unwrap(),
+                pni_verified: None,
+                client_timestamp: now,
+                server_timestamp: now,
+                needs_receipt: false,
+                unidentified_sender: false,
+                was_plaintext: false,
+                server_guid: None,
+            },
+            body: ContentBody::DataMessage(Default::default()),
+        }))
+    }
+
+    #[tokio::test]
+    async fn suspend_background_redraws_until_queue_empty() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let stream = tokio_stream::iter([message(), Received::QueueEmpty, message()]);
+        forward_messages(stream, &tx, &mut Backoff::new())
+            .await
+            .unwrap();
+
+        assert!(matches!(rx.try_recv(), Ok(Event::CatchingUp(true))));
+        let queued = rx.try_recv().unwrap();
+        assert!(matches!(queued, Event::Message(_)));
+        assert!(!queued.requests_redraw(true));
+        assert!(!Event::Tick.requests_redraw(true));
+        assert!(Event::Paste("hello".into()).requests_redraw(true));
+        assert!(Event::Resize { cols: 80, rows: 24 }.requests_redraw(true));
+
+        let finished = rx.try_recv().unwrap();
+        assert!(matches!(finished, Event::CatchingUp(false)));
+        assert!(finished.requests_redraw(true));
+        let live = rx.try_recv().unwrap();
+        assert!(matches!(live, Event::Message(_)));
+        assert!(live.requests_redraw(false));
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupted_catch_up_resumes_rendering_before_reconnect() {
+        let (tx, mut rx) = mpsc::channel(8);
+        for _ in 0..2 {
+            forward_messages(tokio_stream::iter([message()]), &tx, &mut Backoff::new())
+                .await
+                .unwrap();
+            assert!(matches!(rx.try_recv(), Ok(Event::CatchingUp(true))));
+            assert!(matches!(rx.try_recv(), Ok(Event::Message(_))));
+            assert!(matches!(rx.try_recv(), Ok(Event::CatchingUp(false))));
+        }
+    }
 }

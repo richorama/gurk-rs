@@ -27,7 +27,6 @@ use crate::command::{Command, WindowMode};
 use crate::cursor::Cursor;
 use crate::data::{AssociatedValue, Message};
 use crate::receipt::{Receipt, ReceiptEvent};
-use crate::storage::MessageId;
 use crate::util::utc_timestamp_msec_to_local;
 
 use super::CHANNEL_VIEW_RATIO;
@@ -230,8 +229,11 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         (false, false) => " Message ",
     };
 
-    let input =
-        Paragraph::new(Text::from(wrapped_input)).block(panel().title(Span::raw(title).cyan()));
+    let mut block = panel().title(Span::raw(title).cyan());
+    if app.catching_up {
+        block = block.title(Line::from(" Catching up… ").right_aligned().yellow());
+    }
+    let input = Paragraph::new(Text::from(wrapped_input)).block(block);
     f.render_widget(input, chunks[1]);
     if !app.select_channel.is_shown {
         f.set_cursor_position((
@@ -455,13 +457,7 @@ fn build_candidates(
         }
     }
 
-    // precalculate names for candidates
-    let names = NameResolver::compute(
-        app,
-        candidates
-            .iter()
-            .map(|message| MessageId::new(channel_id, message.arrived_at)),
-    );
+    let names = NameResolver::compute(app, channel_id, candidates.iter().map(|msg| msg.from_id));
 
     // message display options
     const TIME_WIDTH: usize = 6; // width of "00:00 "
