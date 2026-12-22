@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow};
@@ -745,57 +744,42 @@ impl App {
     }
 
     fn handle_receipt(&mut self, sender_uuid: Uuid, receipt: Receipt, mut timestamps: Vec<u64>) {
-        let sender_channels: Vec<ChannelId> = self
-            .channels()
-            .iter()
-            .filter(|channel| match channel.id {
+        if timestamps.is_empty() || receipt == Receipt::Nothing {
+            return;
+        }
+        timestamps.sort_unstable();
+        timestamps.dedup();
+
+        // Probe the (channel_id, arrived_at) key instead of loading the entire history
+        // for every receipt. All timestamps in a receipt belong to the same channel.
+        for channel in self.channels() {
+            let is_recipient = match channel.id {
                 ChannelId::User(uuid) => uuid == sender_uuid,
                 ChannelId::Group(_) => channel
                     .group_data
                     .as_ref()
-                    .map(|group_data| group_data.members.contains(&sender_uuid))
-                    .unwrap_or(false),
-            })
-            .map(|channel| channel.id)
-            .collect();
+                    .is_some_and(|group| group.members.contains(&sender_uuid)),
+            };
+            if !is_recipient {
+                continue;
+            }
 
-        timestamps.sort_unstable_by_key(|&ts| Reverse(ts));
-        if timestamps.is_empty() {
-            return;
-        }
-
-        let mut found_channel_id = None;
-        let mut messages_to_store = Vec::new();
-
-        'outer: for channel_id in sender_channels {
-            let mut messages = self.storage.messages(channel_id).rev();
-            for &ts in &timestamps {
-                // Note: `&mut` is needed to advance the iterator `messages` with each `ts`.
-                // Since these are sorted in reverse order, we can continue advancing messages
-                // without consuming them.
-                if let Some(msg) = (&mut messages)
-                    .take_while(|msg| msg.arrived_at >= ts)
-                    .find(|msg| msg.arrived_at == ts)
-                {
-                    let mut msg = msg;
-                    if msg.receipt < receipt {
-                        msg.receipt = msg.receipt.max(receipt);
-                        messages_to_store.push(msg);
-                    }
-                    found_channel_id = Some(channel_id);
+            let channel_id = channel.id;
+            let messages: Vec<_> = timestamps
+                .iter()
+                .filter_map(|&ts| self.storage.message(MessageId::new(channel_id, ts)))
+                .filter(|msg| msg.edit.is_none())
+                .collect();
+            if messages.is_empty() {
+                continue;
+            }
+            for mut message in messages {
+                if message.receipt < receipt {
+                    message.receipt = receipt;
+                    self.store_message(channel_id, message);
                 }
             }
-
-            if found_channel_id.is_some() {
-                // if one ts was found, then all other ts have to be in the same channel
-                break 'outer;
-            }
-        }
-
-        if let Some(channel_id) = found_channel_id {
-            for message in messages_to_store {
-                self.store_message(channel_id, message);
-            }
+            break;
         }
     }
 
@@ -1062,6 +1046,68 @@ mod tests {
     use crate::data::Channel;
 
     use super::*;
+
+    fn add_group(app: &mut App, members: Vec<Uuid>) -> ChannelId {
+        let channel_id = ChannelId::from_master_key_bytes([7; 32]).unwrap();
+        app.store_channel(Channel {
+            id: channel_id,
+            name: "group".to_string(),
+            group_data: Some(crate::data::GroupData {
+                master_key_bytes: [7; 32],
+                members,
+                revision: 0,
+            }),
+            unread_messages: 0,
+            muted: false,
+            typing: TypingSet::GroupTyping(Default::default()),
+            expire_timer: None,
+        });
+        channel_id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receipts_update_matching_messages_in_storage_and_window() {
+        let (mut app, _events, _sent_messages) = test_app().await;
+        let channel_id = app.selected_channel_id().unwrap();
+        let sender = channel_id.user().unwrap();
+        for ts in [10, 20, 30] {
+            app.store_message(channel_id, Message::text(app.user_id, ts, "hi".into()));
+        }
+
+        // Missing and repeated timestamps must not skip the next matching message.
+        app.handle_receipt(sender, Receipt::Read, vec![10, 25, 30, 30]);
+        app.handle_receipt(sender, Receipt::Delivered, vec![10, 20, 30]);
+
+        for (ts, expected) in [
+            (10, Receipt::Read),
+            (20, Receipt::Delivered),
+            (30, Receipt::Read),
+        ] {
+            let stored = app.storage.message(MessageId::new(channel_id, ts)).unwrap();
+            assert_eq!(stored.receipt, expected);
+            let visible = app.window.as_ref().unwrap().get(ts).unwrap();
+            assert_eq!(visible.receipt, expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receipts_skip_edit_history_and_unrelated_groups() {
+        let (mut app, _events, _sent_messages) = test_app().await;
+        let direct = app.selected_channel_id().unwrap();
+        let sender = direct.user().unwrap();
+        let group = add_group(&mut app, vec![sender]);
+        let mut edit = Message::text(app.user_id, 42, "edit".into());
+        edit.edit = Some(0);
+        app.storage.store_message(direct, &edit);
+        app.store_message(group, Message::text(app.user_id, 42, "group".into()));
+
+        app.handle_receipt(Uuid::new_v4(), Receipt::Read, vec![42]);
+        app.handle_receipt(sender, Receipt::Delivered, vec![42]);
+
+        let receipt = |id| app.storage.message(MessageId::new(id, 42)).unwrap().receipt;
+        assert_eq!(receipt(direct), edit.receipt);
+        assert_eq!(receipt(group), Receipt::Delivered);
+    }
 
     /// Overwrites the unread counter of the given channel in memory and storage.
     fn set_unread(app: &mut App, channel_id: ChannelId, unread_messages: u32) {

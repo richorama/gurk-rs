@@ -15,15 +15,13 @@ use presage::proto::{
     AttachmentPointer, DataMessage, EditMessage, GroupContextV2, ReceiptMessage, SyncMessage,
 };
 use presage::store::ContentsStore;
-use presage::{
-    libsignal_service::content::{Content, ContentBody},
-    model::messages::Received,
-};
+use presage::libsignal_service::content::ContentBody;
+use presage::model::messages::Received;
 use presage_store_sqlite::SqliteStore;
 use sha2::Digest;
 use tokio::sync::oneshot;
-use tokio_stream::{Stream, StreamExt};
-use tracing::{error, warn};
+use tokio_stream::Stream;
+use tracing::error;
 use uuid::Uuid;
 
 use crate::data::{Channel, ChannelId, GroupData, Message};
@@ -461,24 +459,8 @@ impl SignalManager for PresageManager {
         self.manager.store().contact_by_id(&id).await.ok()?
     }
 
-    async fn receive_messages(
-        &mut self,
-    ) -> anyhow::Result<Pin<Box<dyn Stream<Item = Box<Content>>>>> {
-        Ok(Box::pin(self.manager.receive_messages().await?.filter_map(
-            |received| match received {
-                Received::Content(content) => Some(content),
-                Received::QueueEmpty => None,
-                Received::Contacts => {
-                    // TODO: <https://github.com/boxdot/gurk-rs/issues/349>
-                    warn!("Received contacts, but not implemented yet");
-                    None
-                }
-                Received::DecryptionError(service_id) => {
-                    error!(?service_id, "Received decryption error");
-                    None
-                }
-            },
-        )))
+    async fn receive_messages(&mut self) -> anyhow::Result<Pin<Box<dyn Stream<Item = Received>>>> {
+        Ok(Box::pin(self.manager.receive_messages().await?))
     }
 
     async fn contacts(&self) -> Box<dyn Iterator<Item = Contact>> {
